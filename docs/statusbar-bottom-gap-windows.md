@@ -1,0 +1,71 @@
+# 状态条离底边偏高（Windows）
+
+## 现象
+
+Windows 上状态条底部到窗口底边的距离明显大于上方到输入框的距离。Mac 上同样
+版本正常。
+
+## 定位结果
+
+`applySlotMargin` 按 `slot.host` 一层的 `padding-bottom` 算差值：
+
+```js
+var absorb = Math.max(0, slot.padBottom - BAR_GAP_BELOW);
+```
+
+这个公式假设「状态条下方除 host 一层之外的留白恒为 0」。该假设只在 Mac
+3.19.1 的形态下近似成立（`#content pb-1` 4px）。宿主的滚动容器与 slot.host
+之间只要多出一层，或壳层底部 padding 与 Mac 版不同，那些留白就落在 host 之上，
+公式看不见，整段留在条下方。
+
+`resolveSlot` 取 `clip.parentElement` 作 host，因此任何插入在滚动容器与
+timeline 之间的额外层级都会整段漏掉。
+
+实测（`scripts/check-statusbar-composer-dock.mjs` 用例 H，1280×738 视口）：
+
+```text
+壳层 pb=4   上 8 / 下 8    margin -8px     ← Mac 形态
+壳层 pb=16  上 8 / 下 8    margin -8px     （下方 8px 之外还有 8px 位于面板外，不计入）
+中间层 pb=8 上 8 / 下 28   margin null     ← 缺陷形态
+中间层 pb=16 上 8 / 下 24  margin -8px     ← 缺陷形态
+```
+
+注意中间层 pb=8 那行 `margin` 是 `null`：公式算出 `8 − 8 = 0`，且
+`absorb > 0` 为假，于是连负 margin 都不写，全部留白留在条下方。
+
+## 修复
+
+改为实测收敛，不再假设层级。清空自身 margin 后读条到面板 `padding-box` 底的
+自然留白，减去与上方相等的目标余量，差值就是补偿量：
+
+- 以 `[data-session-id]` 面板的 `padding-box` 底为唯一基准，`#content` 等外层
+  padding 自动包含在实测值里。
+- 测量前显式写 `marginBottom:'0px'` 而不是清空。清空会让 CSS 规则的
+  `margin-bottom:4px` 回弹，把测量结果带偏 4px（探针实测位移 12px 而非 8px）。
+- 用 `box.height / offsetHeight` 换算 zoom 下的 CSS px。
+- 测不出（无几何 API、面板不在条祖先内、缩放比异常）时清掉内联值，退回 CSS
+  的 4px 余量。写死 0 会让条贴边。
+
+`slot` 同步携带 `pane` 引用，`padBottom` 字段删除。
+
+## 验证
+
+```sh
+npm run test:composer-dock   # 含用例 H：六个外层留白变体下方间距必须恒等
+npm run test:scroll-stability
+npm run test:layout          # 78 场景
+npm run test:interaction
+npm run test:inject-chain
+npm test                     # 142
+python3 core/sync_plugin.py --check
+```
+
+覆盖形态与结果（全部收敛到上 8 / 下 8）：
+
+```text
+baseline / shell16 / shell32 / mid8 / mid16 / panePb12 / timeline0 / timeline32
+zoom125 / zoom125+mid8 / zoom15+shell16
+```
+
+真机验收：读取 `~/.zcode/zcode-statusbar/diag-<n>.json` 的 `gap` 字段，
+`{ above, below }` 两个数应相等（±1px 取整）。
