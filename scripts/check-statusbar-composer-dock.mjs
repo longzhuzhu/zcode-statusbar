@@ -74,6 +74,53 @@ const HOST_HTML = (src) => `<!doctype html><html><head><meta charset="utf-8"><st
 <script>${src}</script>
 </body></html>`;
 
+// 槽位之上各层底部留白的参数化夹具。真机 #content 的 pb-1(4px) 与宿主版本差异插入的
+// 中间层都落在「槽位之外」，applySlotMargin 只看 host 一层时会把它们整段留下。
+const VARIANT_HTML = (src, { shellPb, midPb }) => `<!doctype html><html><head><meta charset="utf-8"><style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; overflow: hidden; }
+  body { font: 12px -apple-system, system-ui, sans-serif; }
+  .shell { display: flex; height: 738px; padding: 0 4px ${shellPb}px 0; flex-direction: column; }
+  .pane { position: relative; display: flex; flex: 1 1 0%; min-height: 0; flex-direction: column; }
+  .timeline { position: relative; display: flex; min-height: 0; flex: 1 1 0%; flex-direction: column; padding-bottom: 16px; }
+  .mid { display: flex; min-height: 0; flex: 1 1 0%; flex-direction: column; }
+  .scroll { min-height: 0; flex: 1 1 0%; overflow-x: hidden; overflow-y: auto; }
+  .content { display: flex; min-height: 100%; flex-direction: column; }
+  .history { height: 2400px; flex: none; background: repeating-linear-gradient(#f6f7f8 0 40px, #fff 40px 80px); }
+  .dock { pointer-events: none; position: sticky; bottom: 0; z-index: 20; display: flex; width: 100%; justify-content: center; }
+  .dock-content { pointer-events: auto; position: relative; z-index: 10; width: 100%; flex-shrink: 0;
+    padding: 0 8px; max-width: 72rem; margin: 0 auto; }
+  .anchor { position: relative; }
+  .region { z-index: 20; width: 100%; flex-shrink: 0; }
+  .surface { position: relative; width: 100%; border: 1px solid rgba(0,0,0,.14); border-radius: 16px; padding: 12px; height: 150px; background: #fff; }
+  .hidden-usage { display: none; }
+  .zsb-est, .zsb-pulse { animation: none !important; opacity: 1 !important; }
+</style></head><body>
+<div class="shell"><div class="pane" data-session-id="sess_demo">
+  <div class="timeline">
+    ${midPb != null ? `<div class="mid" style="padding-bottom:${midPb}px">` : ''}
+    <div class="scroll">
+      <div class="content">
+        <div class="history"></div>
+        <div class="dock"><div class="dock-content"><div class="anchor">
+          <div class="region chat-composer-region" data-testid="v4-composer">
+            <div class="hidden-usage" data-usage-used="142600" data-usage-max="200000"></div>
+            <div class="chat-composer-input-surface surface">输入消息…</div>
+          </div>
+        </div></div></div>
+      </div>
+    </div>
+    ${midPb != null ? '</div>' : ''}
+  </div>
+</div></div>
+<script>
+  window.__ZCODE_STATUSBAR_BRIDGE__ = { getPaneId: () => 'workspace-main', getSessionSnapshot: () => null, getContextBreakdown: () => ({ used: 142600, size: 200000 }) };
+  window.__ZCODE_STATUSBAR_VERSION__ = 'test';
+  window.__ZCODE_STATUSBAR_TURN__ = { tokPerSec: 87, estimated: true, updatedAt: Date.now() };
+</script>
+<script>${src}</script>
+</body></html>`;
+
 // 宿主结构变形的兜底：composer 在一个 overflow:hidden 的外壳里，外壳不是滚动容器。
 // 「overflow 非 visible」不足以认定滚动容器——必须真是 auto/scroll 且内容可滚。
 // 否则条会被挂到不该挂的层（真机曾因把任意裁剪层当滚动容器而错位）。
@@ -255,7 +302,56 @@ try {
     await fallbackPage.close();
   }
 
+  // H：槽位之上的留白不是常量的。applySlotMargin 只读 host 一层的 padding-bottom，
+  // 而这层之上的壳层（真机 #content pb-1）、以及宿主版本差异插入的中间层，它们的
+  // padding 会让条离面板底更远。Windows 上表现为「状态条离底边偏高」。判据：无论
+  // 壳层与中间层怎么变，条到面板底的距离必须恒等于 bar 到输入框的距离。
+  const VARIANTS = [
+    { label: '壳层 pb=4（真机 Mac 形态）', shellPb: 4, midPb: null },
+    { label: '壳层 pb=16', shellPb: 16, midPb: null },
+    { label: '壳层 pb=32', shellPb: 32, midPb: null },
+    { label: '中间层 pb=8', shellPb: 4, midPb: 8 },
+    { label: '中间层 pb=16', shellPb: 4, midPb: 16 },
+    { label: '壳层 16 + 中间层 8', shellPb: 16, midPb: 8 },
+  ];
+  const spacingRows = [];
+  for (const v of VARIANTS) {
+    const p = await browser.newPage({ viewport: { width: 1280, height: 738 } });
+    try {
+      const errs = [];
+      p.on('pageerror', (e) => errs.push(String(e)));
+      await p.setContent(VARIANT_HTML(ASSETS, v));
+      await p.waitForTimeout(1500);
+      const row = await p.evaluate(() => {
+        const sc = document.querySelector('.scroll');
+        sc.scrollTop = sc.scrollHeight;
+        const bar = [...document.querySelectorAll('.zsb-bar')].pop();
+        const b = bar.getBoundingClientRect();
+        const region = document.querySelector('.region').getBoundingClientRect();
+        const pane = document.querySelector('[data-session-id]').getBoundingClientRect();
+        return {
+          gapAbove: Math.round(b.top - region.bottom),
+          gapBelow: Math.round(pane.bottom - b.bottom),
+          margin: bar.style.marginBottom || null,
+        };
+      });
+      spacingRows.push({ ...row, label: v.label, errors: errs });
+    } finally {
+      await p.close();
+    }
+  }
+  const spacingCtx = JSON.stringify(spacingRows);
+  for (const r of spacingRows) {
+    assert.deepEqual(r.errors, [], '变体 ' + r.label + ' 不得报错: ' + spacingCtx);
+    assert.ok(Math.abs(r.gapBelow - r.gapAbove) <= 2,
+      '变体「' + r.label + '」上下间距必须对称（上 ' + r.gapAbove + ' / 下 ' + r.gapBelow + '）: ' + spacingCtx);
+  }
+  const belowSet = new Set(spacingRows.map((r) => r.gapBelow));
+  assert.equal(belowSet.size, 1,
+    '条到面板底的距离不得随外层留白变化（实测 ' + [...belowSet].join(' / ') + '）: ' + spacingCtx);
+
   console.log('Passed composer-dock: 状态条在输入框下方、完整可见、重载与重复注入都不累积');
+  console.log('Passed composer-dock: 外层留白变化时底部间距恒定 ' + JSON.stringify(spacingRows.map((r) => [r.gapAbove, r.gapBelow])));
   await page.close();
 } finally {
   await browser.close();

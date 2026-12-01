@@ -38,7 +38,7 @@ SyntaxError 中断整串、后续资产不再执行（表现为「改了代码�
 | `__ZCODE_STATUSBAR_STREAM_TEXT__` | 内核（可选钩子） | turn-stats.js | 函数，返回当前流式输出文本；优先于长度钩子与 DOM |
 | `__ZCODE_STATUSBAR_STREAM_LENGTH__` | 内核（可选钩子） | turn-stats.js | 函数，返回当前流式输出文本长度（store 直喂，优先于 DOM 选择器） |
 | `__ZCODE_STATUSBAR_STREAM_SELECTORS__` | 内核/诊断（可选） | turn-stats.js | 数组，覆盖默认 DOM 选择器候选 |
-| `__ZCODE_STATUSBAR_DIAG__` | statusbar.js | 内核（diag 轮询） | `{ version, stage, ts, mounted, paneId, lastError, hasBridge, hasRamp, hasTurn, hasSession, bar }`；挂载各分支实时更新，供 `diag-<n>.json` 落盘 |
+| `__ZCODE_STATUSBAR_DIAG` | statusbar.js | 内核（diag 轮询，`inject-main.cjs` 读同名） | `{ version, stage, ts, mounted, paneId, lastError, hasBridge, hasRamp, hasTurn, hasSession, bar, slot, gap }`；挂载各分支实时更新，供 `diag-<n>.json` 落盘。`slot` 为 `outer`/`inner`；`gap` 为槽位挂载下条的实测上下间距 `{ above, below }`（CSS px，已除 zoom），回退挂载为 `null` |
 | `__ZCODE_STATUSBAR_DISPOSE__` | statusbar.js | 内核（热重载） | 函数，拆条并清理定时器、ResizeObserver 与全局监听。内核重载串以调用它开头；缺失时旧实例残留，每轮重载叠加一条状态条。statusbar.js 启动时另扫一次同页孤儿条，收掉旧版本遗留的实例 |
 
 ## 3. window 事件（全部在 `window` 上派发/监听）
@@ -312,7 +312,7 @@ ramp 缺失的降级：速度/子代理速度数字与上下文圆环描边均�
    见 core/inject-main.cjs 的 EVENT_SHIM / forceRefresh / runUninstallAndRelaunch）。
    `:reset-session` 无内核消费方：纯渲染端行为（本地清显示），事件保留作扩展点。
 7. **身份**：桥缺失或 `getPaneId()` 为空时 statusbar 不渲染（常驻轮询，身份恢复即自动挂上）。
-   渲染端只写 `window.__ZCODE_STATUSBAR_DIAG__`（见 §2），内核把它落盘为 `diag-<n>.json`；
+   渲染端只写 `window.__ZCODE_STATUSBAR_DIAG`（见 §2），内核把它落盘为 `diag-<n>.json`；
    菜单不再提供"复制诊断"入口，排障一律读该文件与 `statusbar.log`。
 
 ## 8. 与 design §9 的偏差登记（汇总）
@@ -344,5 +344,6 @@ ramp 缺失的降级：速度/子代理速度数字与上下文圆环描边均�
 | 23 | 活动弹层改为活弹层：session 帧到达时与子代理面板一样重建 | 原实现只在打开时生成 timing 与趋势曲线，之后仅更新 TPS 一行，于是新 TPS 与旧曲线、旧耗时并排显示，关掉重开才同步。重建走 `openPop` 复用同一套装配，避免为三个字段写增量更新路径 | statusbar.js `refreshLivePop`；测试「活动弹层随新聚合帧刷新耗时与曲线」 |
 | 24 | 底部留白补偿以状态条 CSS `margin-top` 为固定目标；纵向 flex 的非起始对齐保留宿主排版 | AskUserQuestion 展开等高度变化期间，实测输入框到状态条的间距会受底部 margin 影响。将该间距反馈成下一轮 margin 会在刷新时反复改变布局；不再将宿主分配的剩余空间当成可回收留白 | statusbar.js `dockBottomMargin`；`npm run test:interaction` 逐帧检查位移、回答、焦点与统计刷新 |
 | 25 | 间距补偿一律在「无补偿基准态」下测量：取几何前先清掉自身写入的 `margin-bottom`，判定与写入解耦，非 null 目标无条件写回 | 宿主 dock 为滚动容器内 `sticky bottom-0` 时，补偿 margin 会经 sticky 钳制与宿主滞后重测量反馈进实测 inset，两态 guard 互斥、渲染节奏驱动持续交替（真机采样证实，见 docs/scroll-bottom-oscillation.md）。基准态测量使每轮从同一自然几何收敛到同一目标；无条件写回是因为测量用的清零必须被恢复，「同值跳写」会残留清零态反而制造新交替 | statusbar.js `dockBottomMargin` / `balanceDockGap`；`npm run test:scroll-stability`；diag `bar.margin`/`bar.top` 真机验收 |
-| 26 | 挂载点从「composer 元素之后（滚动容器内）」改为「滚动容器之父节点末尾（滚动容器外）」，并用负 `margin-bottom` 吸收宿主留在该层的 `padding-bottom` | 滚动容器（`overflow-y:auto`）是最近的裁剪祖先，状态条住在容器内时其可视下沿即容器底沿，「贴窗口底」与「完整可见」在该位置零和。真机 3.19.1 实测：容器外遗留 `timeline pb-4`(16px) + `#content pb-1`(4px)，加上自身 4px margin 构成截图红框里 24px 死区，且 `clippingAncestor` 把回收范围限制在容器内后一行都收不到。移到容器外后两者不再冲突：负 margin 取 `-(paddingBottom − 8px)`，让条底距面板底 8px、与上方 margin-top 的 8px 相等（全吸收会压到 `#content pb-1` 上，真机观感是贴死边框、且上下不对称）。结构认不出（无裁剪祖先、裁剪祖先是 pane、或宿主无 `getComputedStyle`）时回退到旧挂载并沿用偏差 25 的补偿，宁可有死区不丢条 | statusbar.js `resolveSlot` / `placeInSlot` / `applySlotMargin`；回退路径 `dockBottomMargin` / `balanceDockGap`；`npm run test:composer-dock`（断言基准为窗口底）、`npm run test:scroll-stability`；diag `slot`/`padBottom` |
+| 26（底部余量的算法规格由 28 取代；本条仅保留挂载位置与回退策略） | 挂载点从「composer 元素之后（滚动容器内）」改为「滚动容器之父节点末尾（滚动容器外）」 | 滚动容器（`overflow-y:auto`）是最近的裁剪祖先，状态条住在容器内时其可视下沿即容器底沿，「贴窗口底」与「完整可见」在该位置零和。真机 3.19.1 实测容器外遗留 `timeline pb-4`(16px) + `#content pb-1`(4px)。结构认不出（无裁剪祖先、裁剪祖先是 pane、或宿主无 `getComputedStyle`）时回退到旧挂载并沿用偏差 25 的补偿，宁可有死区不丢条 | statusbar.js `resolveSlot` / `placeInSlot`；回退路径 `dockBottomMargin` / `balanceDockGap`；`npm run test:composer-dock`、`npm run test:scroll-stability`；diag `slot` |
 | 27 | 弹层水平位置从「固定居中于状态条」改为「中心锚定被点击的 pill」，越界时夹进视口留 8px | 弹层是 `.zsb-bar` 的绝对定位子节点，原先靠 `left:50% + translateX(-50%)` 恒居中，无论点哪个 pill 都在同一位置弹出，与点击位置没有视觉关联。改为读 pill 的 `offsetLeft/offsetWidth` 求中心，只写 `transform:translateX()`、保留 CSS `left:50%` 作为基准位置——弹层的 shrink-to-fit 可用宽度依赖 `left`，改动它会连带改变弹层宽度（activity 弹层的趋势图按容器像素宽定点绘制）。重算挂在 `render()` 与 ResizeObserver 回调里（均在 `fitBar` 之后），不新增 resize/scroll 监听：弹层作为 bar 的子节点随 bar 整体位移自动跟随，只有 pill 在 bar 内的相对位置变化才需要重算。锚点 pill 被降级阶梯隐藏（`offsetWidth === 0`）时自动关闭弹层，不留无主弹层；无几何 API 的环境（单测 DOM 桩）整段跳过，不因测量能力缺失误判隐藏而关闭弹层 | statusbar.js `placePop` / `resetPopAnchor` / `POP_PILL`；`npm run test:layout`（逐 pill 居中、贴边夹取、pill 隐藏自动关闭）；测试「锚定：几何 API 缺失的桩环境不误判」 |
+| 28 | 槽位的底部负 margin 改由实测收敛：清空自身 margin 后读条到面板 padding-box 底的自然留白，减去目标余量作为补偿量，不再按 `host` 单层 `padding-bottom` 算差值 | 偏差 26 的公式假设「槽位之上的留白恒为 0」。该假设只在 Mac 3.19.1 的 `#content pb-1`(4px) 下成立。宿主插入中间层、或壳层底部 padding 与 Mac 版不同时，那些留白落在 `host` 之上，公式看不见，整段留在条下方，表现为「状态条离底边偏高」（Windows 报告）。实测夹具中间层 8px 即可让下方间距从 8 变成 28。改为直接量：清空自身 margin 后以面板 `padding-box` 底为基准读自然留白，差值就是要抵消的量，一次测量覆盖任意层数。测量前必须显式写 `marginBottom:'0px'` 而非清空，否则 CSS 规则的 4px 回弹会把结果带偏 4px。测不出时清掉内联值退回 CSS 的 4px 余量 | statusbar.js `measureSlotAbsorb` / `applySlotMargin`；`npm run test:composer-dock` 用例 H（壳层 4/16/32px、中间层 8/16px 六个变体下方间距必须恒等）；diag `gap`（实测上下间距） |

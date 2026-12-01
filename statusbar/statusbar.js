@@ -1346,14 +1346,12 @@
     return pane;
   }
 
-  // 挂载槽位：把条放在滚动容器【外】的那一层（timeline），并用自身负 margin 吸收宿主
-  // 留在容器外的底部 padding。
+  // 挂载槽位：把条放在滚动容器【外】的那一层（timeline）。
   //
-  // 宿主 3.19.1 的层级（app.asar 反查）：timeline(pb-4) > scroll(overflow-y:auto) > … >
-  // dock(sticky bottom-0) > dock-content > region[data-testid=v4-composer]。滚动容器是
-  // 裁剪祖先，条若住在容器内，其可视下沿就是容器底，「贴底」与「完整可见」在该位置零和
-  // ——这正是底部 24px 死区反复回归的根源。搬到容器外后两者不再冲突：条贴 timeline 的
-  // padding-box 底，负 margin 等于 padding 时条底正好落在 #content 的 pb-1 上（4px）。
+  // 宿主 3.19.1 的层级（app.asar 反查）：#content(pb-1) > pane > timeline(pb-4) >
+  // scroll(overflow-y:auto) > … > dock(sticky bottom-0) > dock-content >
+  // region[data-testid=v4-composer]。滚动容器是裁剪祖先，条若住在容器内，其可视下沿就是
+  // 容器底，「贴底」与「完整可见」在该位置零和——这正是底部 24px 死区反复回归的根源。
   //
   // 结构不认识时返回 null，调用方回退到「region 之后」的旧挂载：宁可有死区，不丢条。
   function resolveSlot(anchor) {
@@ -1379,8 +1377,7 @@
     var host = clip.parentElement;
     // 宿主槽位不能脱离本会话面板：否则条会挂到别的窗格/页面层级上
     if (!host || !pane.contains(host)) return null;
-    var padBottom = parseFloat(W.getComputedStyle(host).paddingBottom) || 0;
-    return { host: host, clip: clip, padBottom: padBottom };
+    return { host: host, clip: clip, pane: pane };
   }
 
   // 把条放进槽位并写入负 margin。padding 随断点变化时重算（见 watchResize）。
@@ -1390,12 +1387,71 @@
     applySlotMargin(bar, slot);
   }
 
-  function applySlotMargin(bar, slot) {
-    // 上下对称：上方 margin-top 与下方余量都取同一个期望值。下面只吸收
-    // 「padding − 余量」——全吸收会把条压到宿主 pb-1 上，真机观感是贴死边框。
+  // 从条自己的底部到面板内沿之间，有多少留白是「结构给的」，需要多少负 margin 抵消
+  // 才能让下方间距等于上方间距。
+  //
+  // 早先按 slot.host 一层的 padding-bottom 算差值，假设槽位之上的留白恒为 0。这个假设
+  // 在宿主插入中间层、或壳层底部 padding 与 Mac 版不同时不成立：那些留白落在 host 之上，
+  // 公式看不见，全部留在条下方。Windows 上表现为「状态条离底边偏高」，实测中间层 8px
+  // 就能让下方间距从 8 变成 28（scripts/check-statusbar-composer-dock.mjs 用例 H）。
+  //
+  // 现在不假设层级，直接量。清空自身 margin 后读自然几何，差值就是要抵消的量：
+  // 无论中间插入几层、每层 padding 多少，一次测量全覆盖。必须显式写 '0px' 而不是清空
+  // ——清空会让 CSS 规则的 margin-bottom:4px 回弹，把测量结果带偏 4px。
+  //
+  // 返回 null 表示测不出（无几何 API、面板不在条祖先内、缩放比异常），调用方保持原值。
+  function measureSlotAbsorb(bar, slot) {
     bar.style.marginTop = BAR_GAP_ABOVE + 'px';
-    var absorb = Math.max(0, slot.padBottom - BAR_GAP_BELOW);
-    bar.style.marginBottom = absorb > 0 ? -absorb + 'px' : '';
+    bar.style.marginBottom = '0px';
+    try {
+      if (!slot.pane || !slot.pane.contains(bar)) return null;
+      var box = bar.getBoundingClientRect();
+      var scale = box.height / bar.offsetHeight;
+      // 面板 zoom 时 rect 是缩放后像素，除以 scale 换回 CSS px
+      if (!(scale > 0) || !isFinite(scale)) return null;
+      var paneStyle = W.getComputedStyle(slot.pane);
+      var paneBox = slot.pane.getBoundingClientRect();
+      // 基准是面板的 padding-box 底：边框不算可回收留白
+      var paneBottom = paneBox.bottom - (parseFloat(paneStyle.borderBottomWidth) || 0) * scale;
+      var natural = (paneBottom - box.bottom) / scale;
+      if (!isFinite(natural)) return null;
+      return natural - BAR_GAP_BELOW; // 留出与上方相等的余量，其余抵消掉
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function applySlotMargin(bar, slot) {
+    var absorb = measureSlotAbsorb(bar, slot);
+    if (absorb == null) {
+      // 测不出：清掉内联值，退回 CSS 规则的 4px 余量，而不是写死 0（写死会让条贴边）
+      bar.style.marginBottom = '';
+      return;
+    }
+    var rounded = Math.round(absorb * 100) / 100;
+    bar.style.marginBottom = Math.abs(rounded) < 0.5 ? '0px' : -rounded + 'px';
+  }
+
+  // 诊断用：条的实测上下间距（CSS px）。Windows 与 Mac 的宿主留白差异只能从真机读，
+  // 这两个数直接回答「离底边偏高多少」。测不出返回 null。
+  function slotGap(bar, slot) {
+    try {
+      var anchor = mountAnchor;
+      if (!anchor || !slot.pane || !slot.pane.contains(bar)) return null;
+      var box = bar.getBoundingClientRect();
+      var scale = bar.offsetHeight ? box.height / bar.offsetHeight : 1;
+      if (!(scale > 0) || !isFinite(scale)) return null;
+      var composer = anchor.getBoundingClientRect();
+      var paneStyle = W.getComputedStyle(slot.pane);
+      var paneBottom = slot.pane.getBoundingClientRect().bottom -
+        (parseFloat(paneStyle.borderBottomWidth) || 0) * scale;
+      return {
+        above: Math.round((box.top - composer.bottom) / scale),
+        below: Math.round((paneBottom - box.bottom) / scale),
+      };
+    } catch (e) {
+      return null;
+    }
   }
 
   // ===== 回退挂载的间距补偿 =====
@@ -1708,7 +1764,8 @@
         bar: barState,
         // 挂载槽位：outer = 滚动容器外（死区可归零）；inner = 回退挂载（结构不认识）
         slot: mountSlot ? 'outer' : (ui && ui.bar ? 'inner' : null),
-        padBottom: mountSlot ? mountSlot.padBottom : null,
+        // 槽位挂载时条的实测上下间距（CSS px，已除 zoom）。回退挂载为 null。
+        gap: mountSlot && ui && ui.bar ? slotGap(ui.bar, mountSlot) : null,
       };
     } catch (e) {
       /* 诊断写入失败静默 */
@@ -1721,7 +1778,7 @@
 
   var mountTimer = null;
   var mountAnchor = null; // 当前挂载的输入框容器（用于检测宿主换 DOM 后重挂）
-  var mountSlot = null; // 滚动容器外的挂载槽位 { host, clip, padBottom }；回退挂载时为 null
+  var mountSlot = null; // 滚动容器外的挂载槽位 { host, clip, pane }；回退挂载时为 null
   var disposers = []; // 全局监听/定时器的清理函数，热重载时由 dispose() 统一回收
 
   // 会话身份：以挂载点所在 SessionPane 的 data-session-id 为准。
@@ -1875,9 +1932,8 @@
     try {
       resizeObserver = new RO(function () {
         fitBar();
-        // 断点切换会改宿主 timeline 的底部 padding：重新读一次，负 margin 跟着变。
+        // 断点切换会改宿主各层的底部 padding：重新实测一次，负 margin 跟着变。
         if (mountSlot && mountSlot.host === ui.bar.parentElement) {
-          mountSlot.padBottom = parseFloat(W.getComputedStyle(mountSlot.host).paddingBottom) || 0;
           applySlotMargin(ui.bar, mountSlot);
         } else {
           balanceDockGap(); // 回退挂载：沿用旧的对称间距补偿
