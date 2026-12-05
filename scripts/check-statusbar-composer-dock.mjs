@@ -16,7 +16,7 @@ import { CHROME } from './render-statusbar.mjs';
 //   B. 状态条整体可见，且底边到窗口底 ≤ 4px（以窗口底为基准，不是以滚动容器为基准）
 //   C. 重复注入（内核热重载）后页面里仍只有一条状态条，且输入框位置不变
 //   D. 采样循环只有一套
-const HOST_HTML = (src) => `<!doctype html><html><head><meta charset="utf-8"><style>
+const HOST_HTML = (src, { historyHeight = 2400, dockPosition = 'sticky' } = {}) => `<!doctype html><html><head><meta charset="utf-8"><style>
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; overflow: hidden; }
   body { font: 12px -apple-system, system-ui, sans-serif; }
@@ -25,11 +25,14 @@ const HOST_HTML = (src) => `<!doctype html><html><head><meta charset="utf-8"><st
   .timeline { position: relative; display: flex; min-height: 0; flex: 1 1 0%; flex-direction: column; padding-bottom: 16px; }
   .scroll { min-height: 0; flex: 1 1 0%; overflow-x: hidden; overflow-y: auto; }
   .content { display: flex; min-height: 100%; flex-direction: column; }
-  .layer { position: relative; display: flex; width: 100%; flex-direction: column; }
-  .history { height: 2400px; flex: none; background: repeating-linear-gradient(#f6f7f8 0 40px, #fff 40px 80px); }
+  /* 宿主消息层是 flex-1（data-v4-timeline-message-layer 带 flex-1）：内容不满一屏时
+     由它吸走剩余空间，把 dock 推到底部。缺这条时短会话夹具的 dock 停在内容末尾，
+     测到的 composer 位置与真机不符。 */
+  .layer { position: relative; display: flex; width: 100%; flex: 1 0 auto; flex-direction: column; }
+  .history { height: ${historyHeight}px; flex: none; background: repeating-linear-gradient(#f6f7f8 0 40px, #fff 40px 80px); }
   .card { display: flex; height: 40px; flex: none; align-items: center; justify-content: space-between;
     margin: 0 8px 8px; padding: 0 12px; border: 1px solid #e5e7eb; border-radius: 12px; background: #fff; }
-  .dock { pointer-events: none; position: sticky; bottom: 0; z-index: 20; display: flex; width: 100%; justify-content: center; }
+  .dock { pointer-events: none; position: ${dockPosition}; bottom: 0; z-index: 20; display: flex; width: 100%; justify-content: center; }
   /* 宿主的宽度基准：dock-content 带 max-w-6xl（72rem=1152px）居中。少了这条，条按
      窗格全宽居中而输入框按内容列居中，左右间隙会差出几百像素（真机实测 220px）。 */
   .dock-content { pointer-events: auto; position: relative; z-index: 10; width: 100%; flex-shrink: 0;
@@ -197,6 +200,7 @@ try {
       dock: [Math.round(dock.top), Math.round(dock.bottom)],
       viewportH: window.innerHeight,
       marginBottom,
+      slot: bar.getAttribute('data-zsb-slot'),
       gapAbove: Math.round(b.top - region.bottom),
       // 死区以窗口底为基准：滚动容器底沿不是可视边界，容器外的 padding 同样留在窗口里
       deadGap: Math.round(window.innerHeight - b.bottom),
@@ -352,6 +356,123 @@ try {
 
   console.log('Passed composer-dock: 状态条在输入框下方、完整可见、重载与重复注入都不累积');
   console.log('Passed composer-dock: 外层留白变化时底部间距恒定 ' + JSON.stringify(spacingRows.map((r) => [r.gapAbove, r.gapBelow])));
+
+  // I：短会话。消息不满一屏时滚动容器不可滚（scrollHeight === clientHeight），旧判据
+  // 恒假，resolveSlot 永远返回 null，条永久停在 inner，Windows 上 27px 下边距常驻
+  // （issue #16 的第二个场景）。新判据只看 dock 层定位形态，与内容多少无关。
+  const shortPage = await browser.newPage({ viewport: { width: 1280, height: 738 } });
+  try {
+    const errs = [];
+    shortPage.on('pageerror', (e) => errs.push(String(e)));
+    await shortPage.setContent(HOST_HTML(ASSETS, { historyHeight: 200 }));
+    await shortPage.waitForTimeout(1500);
+    const short = await shortPage.evaluate(() => {
+      const sc = document.querySelector('.scroll');
+      const bar = [...document.querySelectorAll('.zsb-bar')].pop();
+      const b = bar.getBoundingClientRect();
+      const region = document.querySelector('.region').getBoundingClientRect();
+      const pane = document.querySelector('[data-session-id]').getBoundingClientRect();
+      return {
+        scrollable: sc.scrollHeight > sc.clientHeight + 1,
+        count: document.querySelectorAll('.zsb-bar').length,
+        slot: bar.getAttribute('data-zsb-slot'),
+        gapAbove: Math.round(b.top - region.bottom),
+        gapBelowPane: Math.round(pane.bottom - b.bottom),
+      };
+    });
+    const shortCtx = JSON.stringify({ short, errors: errs });
+    assert.deepEqual(errs, [], '短会话不得报错: ' + shortCtx);
+    assert.equal(short.scrollable, false, '短会话夹具必须不可滚（否则测不到该场景）: ' + shortCtx);
+    assert.equal(short.count, 1, '短会话仍应只有一条状态条: ' + shortCtx);
+    assert.equal(short.slot, 'outer', '短会话也应挂到滚动容器外: ' + shortCtx);
+    assert.ok(Math.abs(short.gapBelowPane - short.gapAbove) <= 2,
+      '短会话上下间距必须对称（上 ' + short.gapAbove + ' / 下 ' + short.gapBelowPane + '）: ' + shortCtx);
+  } finally {
+    await shortPage.close();
+  }
+
+  // J：冷启动迁移。挂载那一刻时间线还没有可滚内容（宿主先渲染壳、历史后到位），
+  // 旧实现落进 inner 后永不重判。新实现：每轮轮询对账槽位，可滚后 1 秒内迁到 outer，
+  // 且不得叠条、输入框位置不漂移。
+  const coldPage = await browser.newPage({ viewport: { width: 1280, height: 738 } });
+  try {
+    const errs = [];
+    coldPage.on('pageerror', (e) => errs.push(String(e)));
+    await coldPage.setContent(HOST_HTML(ASSETS, { historyHeight: 0 }));
+    await coldPage.waitForTimeout(1400);
+    const beforeGrow = await coldPage.evaluate(() => {
+      const sc = document.querySelector('.scroll');
+      const bar = [...document.querySelectorAll('.zsb-bar')].pop();
+      return {
+        scrollable: sc.scrollHeight > sc.clientHeight + 1,
+        count: document.querySelectorAll('.zsb-bar').length,
+        slot: bar ? bar.getAttribute('data-zsb-slot') : null,
+        composer: Math.round(document.querySelector('.region').getBoundingClientRect().top),
+      };
+    });
+    await coldPage.evaluate(() => { document.querySelector('.history').style.height = '2400px'; });
+    await coldPage.waitForTimeout(2200);
+    const afterGrow = await coldPage.evaluate(() => {
+      const bar = [...document.querySelectorAll('.zsb-bar')].pop();
+      const b = bar.getBoundingClientRect();
+      const region = document.querySelector('.region').getBoundingClientRect();
+      const pane = document.querySelector('[data-session-id]').getBoundingClientRect();
+      return {
+        count: document.querySelectorAll('.zsb-bar').length,
+        slot: bar.getAttribute('data-zsb-slot'),
+        gapAbove: Math.round(b.top - region.bottom),
+        gapBelowPane: Math.round(pane.bottom - b.bottom),
+        composer: Math.round(region.top),
+      };
+    });
+    const coldCtx = JSON.stringify({ beforeGrow, afterGrow, errors: errs });
+    assert.deepEqual(errs, [], '冷启动迁移不得报错: ' + coldCtx);
+    assert.equal(beforeGrow.scrollable, false, '冷启动初始态必须不可滚: ' + coldCtx);
+    assert.equal(beforeGrow.slot, 'outer', '新判据在冷启动首轮就应挂 outer: ' + coldCtx);
+    assert.equal(afterGrow.count, 1, '迁移后仍应只有一条状态条: ' + coldCtx);
+    assert.equal(afterGrow.slot, 'outer', '内容到位后应保持 outer: ' + coldCtx);
+    assert.ok(Math.abs(afterGrow.gapBelowPane - afterGrow.gapAbove) <= 2,
+      '迁移后上下间距必须对称（上 ' + afterGrow.gapAbove + ' / 下 ' + afterGrow.gapBelowPane + '）: ' + coldCtx);
+    assert.ok(Math.abs(afterGrow.composer - beforeGrow.composer) <= 2,
+      '迁移不得让输入框漂移: ' + coldCtx);
+  } finally {
+    await coldPage.close();
+  }
+
+  // K：浮窗形态（侧栏完整视图）。dock 为 absolute，滚动容器照样可滚——正是旧判据会
+  // 误挂 outer 的形态。新判据要求 sticky，识别到 absolute 后保持 inner，且不得迁移。
+  const floatingPage = await browser.newPage({ viewport: { width: 1280, height: 738 } });
+  try {
+    const errs = [];
+    floatingPage.on('pageerror', (e) => errs.push(String(e)));
+    await floatingPage.setContent(HOST_HTML(ASSETS, { dockPosition: 'absolute' }));
+    await floatingPage.waitForTimeout(1500);
+    const at1 = await floatingPage.evaluate(() => {
+      const bar = [...document.querySelectorAll('.zsb-bar')].pop();
+      return { count: document.querySelectorAll('.zsb-bar').length, slot: bar ? bar.getAttribute('data-zsb-slot') : null };
+    });
+    await floatingPage.waitForTimeout(1800);
+    const at3 = await floatingPage.evaluate(() => {
+      const sc = document.querySelector('.scroll');
+      const bar = [...document.querySelectorAll('.zsb-bar')].pop();
+      return {
+        scrollable: sc.scrollHeight > sc.clientHeight + 1,
+        count: document.querySelectorAll('.zsb-bar').length,
+        slot: bar ? bar.getAttribute('data-zsb-slot') : null,
+      };
+    });
+    const floatCtx = JSON.stringify({ at1, at3, errors: errs });
+    assert.deepEqual(errs, [], '浮窗形态不得报错: ' + floatCtx);
+    assert.equal(at3.scrollable, true, '浮窗夹具的滚动容器仍可滚（旧判据会误挂 outer）: ' + floatCtx);
+    assert.equal(at1.count, 1, '浮窗形态仍应只有一条状态条: ' + floatCtx);
+    assert.equal(at1.slot, 'inner', '浮窗形态应保持 inner: ' + floatCtx);
+    assert.equal(at3.count, 1, '浮窗形态不得叠条: ' + floatCtx);
+    assert.equal(at3.slot, 'inner', '浮窗形态 3 秒内不得迁移: ' + floatCtx);
+  } finally {
+    await floatingPage.close();
+  }
+
+  console.log('Passed composer-dock: 短会话、冷启动迁移与浮窗形态的槽位判定');
   await page.close();
 } finally {
   await browser.close();
