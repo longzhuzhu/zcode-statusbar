@@ -69,3 +69,33 @@ zoom125 / zoom125+mid8 / zoom15+shell16
 
 真机验收：读取 `~/.zcode/zcode-statusbar/diag-<n>.json` 的 `gap` 字段，
 `{ above, below }` 两个数应相等（±1px 取整）。
+
+## 0.2.5 修复（issue #16：上面这段修复没有执行）
+
+0.2.4 的实测收敛没有失效，是根本没有执行。真机 diag 为 `slot:"inner"`、`gap:null`，
+说明 `measureSlotAbsorb` 那条路径从未进入：`resolveSlot` 只在挂载那一刻解析一次，
+而冷启动时时间线尚无可滚内容（`scrollHeight > clientHeight` 为假），状态条落进
+inner 回退挂载后再也不会重新判定。回退路径只回收滚动容器以内的留白，容器下方约
+27px 留在条下方。
+
+同一个判据还影响所有消息不满一屏的短会话：可滚性恒假，`resolveSlot` 永远返回 null，
+这些会话在 Mac 与 Windows 上都会永久停在回退挂载。issue 原案的「最多 1 秒延迟」
+只覆盖「历史加载完即可滚」的场景。
+
+修复（ADR 0002）：槽位判定不再问「能不能滚」，改问「宿主 dock 层是不是 sticky」。
+宿主 `ConversationTimeline.tsx` 里两种形态的真实差异就是 dock 的定位：正常会话
+`sticky bottom-0`，侧栏浮窗 `absolute inset-x-0 bottom-0`。
+
+- `dockPosition()`：`[data-v4-composer-dock]` 属性优先，缺属性时向上找第一个
+  `position: sticky` 祖先兜底；结果 `sticky` / `absolute` / `unknown`。
+- `resolveSlot`：`sticky` 才返回槽位；删除可滚判据；保留 `overflow-y: auto|scroll`
+  与 `pane.contains(host)` 健全性检查。
+- `attemptMount`：已挂载时每轮对账，形态与槽位不符则卸载重建（浮窗切换可能不换
+  anchor，必须双向对账）。
+- 浮窗形态保持 inner：宿主用 dock 实测高度裁剪收起态，状态条撑高约 30px 是代价。
+- 回退路径算法不动：将来识别落空时 27px 会重现，改它之前必须先复现并排除偏差 25
+  的振荡。
+
+diag 新增 `dock` 字段（`sticky` / `absolute` / `unknown`），真机验收时与 `slot`、
+`gap` 一起读：`slot === "outer"`、`dock === "sticky"`、`gap` 两个数相等（±1）。
+短会话（消息不满一屏）应给出同样结论；切到浮窗形态后 `slot === "inner"` 且条不消失。
