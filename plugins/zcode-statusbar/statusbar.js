@@ -1346,6 +1346,50 @@
     return pane;
   }
 
+  // 锚点所属的会话面板；找不到返回 null（调用方按结构认不出处理）。
+  function paneOf(anchor) {
+    try {
+      return anchor && anchor.closest ? anchor.closest(SESSION_SELECTOR) : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // 宿主 dock 层的定位形态，决定状态条能否挂到滚动容器外：
+  // - sticky：正常会话，dock 随滚动视口贴底，条可外挂到滚动容器之父节点（outer）。
+  // - absolute：侧栏浮窗形态，输入区绝对定位在时间线底部、不被滚动容器裁剪，
+  //   条必须留在 dock 内（inner），否则浮窗布局被顶坏。
+  // - unknown：结构认不出，调用方按 inner 处理并继续轮询。
+  //
+  // 宿主 3.18.0 源码里两种形态的唯一差异就是 dock 的定位（ConversationTimeline.tsx：
+  // sticky bottom-0 与 absolute inset-x-0 bottom-0），滚动容器在浮窗下同样可滚——
+  // 所以「能不能滚」不能作为外挂判据（见 ADR 0002）。
+  //
+  // 识别顺序：属性优先（宿主自己声明结构位置），sticky 祖先兜底（3.19.1 是否保留
+  // data-v4-composer-dock 无法离线证实）。只读。
+  function dockPosition(anchor, pane) {
+    if (!anchor || !pane || typeof W.getComputedStyle !== 'function') return 'unknown';
+    if (!pane.contains(anchor)) return 'unknown';
+    try {
+      var dock = anchor.closest('[data-v4-composer-dock]');
+      // 属性层可能只是外壳：以它自身的位置为准；静态定位（草稿居中态）按 unknown
+      // 处理——草稿态本就 unmountBar，不参与槽位判定。
+      if (dock) {
+        var pos = W.getComputedStyle(dock).position;
+        if (pos === 'sticky' || pos === 'absolute') return pos;
+        return 'unknown';
+      }
+      // 属性缺失：向上找第一个 sticky 祖先。只认 sticky 不认 absolute——
+      // 任意绝对定位祖先都不是 dock 的证据（弹层、浮标都可能 absolute）。
+      for (var n = anchor.parentElement; n && n !== pane; n = n.parentElement) {
+        if (W.getComputedStyle(n).position === 'sticky') return 'sticky';
+      }
+      return 'unknown';
+    } catch (e) {
+      return 'unknown';
+    }
+  }
+
   // 挂载槽位：把条放在滚动容器【外】的那一层（timeline）。
   //
   // 宿主 3.19.1 的层级（app.asar 反查）：#content(pb-1) > pane > timeline(pb-4) >
@@ -1353,27 +1397,25 @@
   // region[data-testid=v4-composer]。滚动容器是裁剪祖先，条若住在容器内，其可视下沿就是
   // 容器底，「贴底」与「完整可见」在该位置零和——这正是底部 24px 死区反复回归的根源。
   //
+  // 判据是 dock 层为 sticky（见 dockPosition），不是「内容可滚」：冷启动与短会话的
+  // 滚动容器不可滚，按可滚判据会永久停在回退挂载（issue #16）。
+  //
   // 结构不认识时返回 null，调用方回退到「region 之后」的旧挂载：宁可有死区，不丢条。
   function resolveSlot(anchor) {
     // 单测的 DOM 桩没有 getComputedStyle：视作结构不认识，走回退挂载。
     if (typeof W.getComputedStyle !== 'function') return null;
-    var pane = null;
-    try {
-      pane = anchor.closest(SESSION_SELECTOR);
-    } catch (e) {
-      return null;
-    }
+    var pane = paneOf(anchor);
     if (!pane) return null;
+    if (dockPosition(anchor, pane) !== 'sticky') return null;
     var clip = clippingAncestor(anchor, pane);
     // clip === pane 表示一路到面板都没有滚动容器：dock 不在可裁剪容器内，结构已变
     if (!clip || clip === pane) return null;
-    // 必须确实是滚动容器（overflow-y 为 auto/scroll 且内容可滚）。仅「overflow 非
+    // 仍要求裁剪祖先确实是滚动容器（overflow-y 为 auto/scroll）。仅「overflow 非
     // visible」不够：overflow:hidden 的外壳、或退化后一路冒泡到的任意裁剪层都会命中，
-    // 把条挂到不该挂的层级。宿主滚不动时贴底语义也不成立，一并按结构认不出处理。
+    // 把条挂到不该挂的层级。
     var clipStyle = W.getComputedStyle(clip);
     var ovY = clipStyle.overflowY;
     if (ovY !== 'auto' && ovY !== 'scroll') return null;
-    if (!(clip.scrollHeight > clip.clientHeight + 1)) return null;
     var host = clip.parentElement;
     // 宿主槽位不能脱离本会话面板：否则条会挂到别的窗格/页面层级上
     if (!host || !pane.contains(host)) return null;
@@ -1764,6 +1806,9 @@
         bar: barState,
         // 挂载槽位：outer = 滚动容器外（死区可归零）；inner = 回退挂载（结构不认识）
         slot: mountSlot ? 'outer' : (ui && ui.bar ? 'inner' : null),
+        // 宿主 dock 层的定位形态：sticky 才允许外挂，absolute 即浮窗保持 inner，
+        // unknown 表示结构认不出（见 resolveSlot 与 ADR 0002）。未挂载为 null。
+        dock: ui && ui.bar ? dockPosition(mountAnchor, paneOf(mountAnchor)) : null,
         // 槽位挂载时条的实测上下间距（CSS px，已除 zoom）。回退挂载为 null。
         gap: mountSlot && ui && ui.bar ? slotGap(ui.bar, mountSlot) : null,
       };
@@ -1840,6 +1885,18 @@
 
     // 换会话不重注入脚本（SPA 内切换），所以每轮都要核对：当前会话是否真实、宿主是否换了 DOM。
     var stale = state.mounted && (anchor !== mountAnchor || !D.contains(ui && ui.bar));
+    // 槽位对账：结构迟到（冷启动先落 inner）、或用户切到/切回浮窗形态时，anchor 可能
+    // 不变而 dock 定位已变，必须每轮重判。形态认不出（unknown）时不迁移——识别失败
+    // 就保持现状，避免结构抖动时来回搬条。迁移走卸载重建：ResizeObserver、事件绑定、
+    // data-zsb-slot 与 margin 全部按新路径初始化，不遗留旧状态。
+    if (state.mounted && !stale) {
+      var dockPos = dockPosition(mountAnchor, paneOf(mountAnchor));
+      if (dockPos !== 'unknown') {
+        var want = dockPos === 'sticky' ? 'outer' : 'inner';
+        var have = mountSlot ? 'outer' : 'inner';
+        if (want !== have) stale = true;
+      }
+    }
     if (stale) unmountBar();
     if (state.mounted) {
       state.paneId = ident.paneId;
