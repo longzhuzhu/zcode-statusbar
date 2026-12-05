@@ -1886,15 +1886,28 @@
     // 换会话不重注入脚本（SPA 内切换），所以每轮都要核对：当前会话是否真实、宿主是否换了 DOM。
     var stale = state.mounted && (anchor !== mountAnchor || !D.contains(ui && ui.bar));
     // 槽位对账：结构迟到（冷启动先落 inner）、或用户切到/切回浮窗形态时，anchor 可能
-    // 不变而 dock 定位已变，必须每轮重判。形态认不出（unknown）时不迁移——识别失败
-    // 就保持现状，避免结构抖动时来回搬条。迁移走卸载重建：ResizeObserver、事件绑定、
-    // data-zsb-slot 与 margin 全部按新路径初始化，不遗留旧状态。
+    // 不变而 dock 定位已变，必须每轮重判。判定不能只看 dockPosition：resolveSlot 还有
+    // 滚动容器与层级健全性检查，只看形态会在「sticky 但不可外挂」时算出 want=outer、
+    // have=inner，每秒卸载重建一次（弹层被反复关闭）。所以 want 直接取 resolveSlot 的
+    // 结果。形态认不出（unknown）时不迁移——识别失败就保持现状，避免结构抖动时来回搬条。
+    // 迁移走卸载重建：ResizeObserver、事件绑定、data-zsb-slot 与 margin 全部按新路径
+    // 初始化，不遗留旧状态。
     if (state.mounted && !stale) {
       var dockPos = dockPosition(mountAnchor, paneOf(mountAnchor));
       if (dockPos !== 'unknown') {
-        var want = dockPos === 'sticky' ? 'outer' : 'inner';
-        var have = mountSlot ? 'outer' : 'inner';
-        if (want !== have) stale = true;
+        if (mountSlot) {
+          // 已是 outer：只在浮窗形态明确（absolute）时降级。sticky 但 resolveSlot 暂时
+          // 返回 null（结构过渡态）不降级——那条落点仍是可用的，降级反而丢位置。
+          if (dockPos === 'absolute') stale = true;
+          else {
+            var reSlot = resolveSlot(mountAnchor);
+            if (reSlot && reSlot.host !== mountSlot.host) stale = true; // 槽位换层，跟着搬
+          }
+        } else if (dockPos === 'sticky') {
+          // 当前是 inner：只有 resolveSlot 真的产出槽位才升级，避免「sticky 但不可外挂」
+          // （缺滚动容器、层级越界）时算出 want=outer 而每秒卸载重建。
+          if (resolveSlot(mountAnchor)) stale = true;
+        }
       }
     }
     if (stale) unmountBar();

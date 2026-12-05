@@ -16,14 +16,15 @@ import { CHROME } from './render-statusbar.mjs';
 //   B. 状态条整体可见，且底边到窗口底 ≤ 4px（以窗口底为基准，不是以滚动容器为基准）
 //   C. 重复注入（内核热重载）后页面里仍只有一条状态条，且输入框位置不变
 //   D. 采样循环只有一套
-const HOST_HTML = (src, { historyHeight = 2400, dockPosition = 'sticky' } = {}) => `<!doctype html><html><head><meta charset="utf-8"><style>
+const HOST_HTML = (src, { historyHeight = 2400, dockPosition = 'sticky',
+  scrollOverflowY = 'auto', dockOpaqueShell = false } = {}) => `<!doctype html><html><head><meta charset="utf-8"><style>
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; overflow: hidden; }
   body { font: 12px -apple-system, system-ui, sans-serif; }
   .shell { display: flex; height: 738px; padding: 0 4px 4px 0; flex-direction: column; }
   .pane { position: relative; display: flex; flex: 1 1 0%; min-height: 0; flex-direction: column; }
   .timeline { position: relative; display: flex; min-height: 0; flex: 1 1 0%; flex-direction: column; padding-bottom: 16px; }
-  .scroll { min-height: 0; flex: 1 1 0%; overflow-x: hidden; overflow-y: auto; }
+  .scroll { min-height: 0; flex: 1 1 0%; overflow-x: hidden; overflow-y: ${scrollOverflowY}; }
   .content { display: flex; min-height: 100%; flex-direction: column; }
   /* 宿主消息层是 flex-1（data-v4-timeline-message-layer 带 flex-1）：内容不满一屏时
      由它吸走剩余空间，把 dock 推到底部。缺这条时短会话夹具的 dock 停在内容末尾，
@@ -33,6 +34,10 @@ const HOST_HTML = (src, { historyHeight = 2400, dockPosition = 'sticky' } = {}) 
   .card { display: flex; height: 40px; flex: none; align-items: center; justify-content: space-between;
     margin: 0 8px 8px; padding: 0 12px; border: 1px solid #e5e7eb; border-radius: 12px; background: #fff; }
   .dock { pointer-events: none; position: ${dockPosition}; bottom: 0; z-index: 20; display: flex; width: 100%; justify-content: center; }
+  /* 宿主常见的圆角裁剪壳：overflow:hidden 但不是滚动容器，dock 仍为 sticky。
+     resolveSlot 的健全性检查会拒绝它，而 dockPosition 仍然报 sticky——两者不一致
+     正是「每秒卸载重建」的触发条件。 */
+  .dock-shell { overflow: hidden; border-radius: 12px; }
   /* 宿主的宽度基准：dock-content 带 max-w-6xl（72rem=1152px）居中。少了这条，条按
      窗格全宽居中而输入框按内容列居中，左右间隙会差出几百像素（真机实测 220px）。 */
   .dock-content { pointer-events: auto; position: relative; z-index: 10; width: 100%; flex-shrink: 0;
@@ -54,6 +59,7 @@ const HOST_HTML = (src, { historyHeight = 2400, dockPosition = 'sticky' } = {}) 
           <div class="history"></div>
           <div class="card"><span>7 个文件已更改 +347 -1</span><span>撤销</span></div>
         </div>
+        ${dockOpaqueShell ? '<div class="dock-shell">' : ''}
         <div class="dock"><div class="dock-content"><div class="anchor">
           <div class="chip">处理中 5/6</div>
           <div class="transition"><div class="layer-slot">
@@ -63,6 +69,7 @@ const HOST_HTML = (src, { historyHeight = 2400, dockPosition = 'sticky' } = {}) 
             </div>
           </div></div>
         </div></div></div>
+        ${dockOpaqueShell ? '</div>' : ''}
       </div>
     </div>
   </div>
@@ -391,28 +398,33 @@ try {
     await shortPage.close();
   }
 
-  // J：冷启动迁移。挂载那一刻时间线还没有可滚内容（宿主先渲染壳、历史后到位），
-  // 旧实现落进 inner 后永不重判。新实现：每轮轮询对账槽位，可滚后 1 秒内迁到 outer，
-  // 且不得叠条、输入框位置不漂移。
+  // J：冷启动迁移（真正的 inner → outer）。宿主先渲染壳、滚动容器后到位（初始
+  // overflow:hidden，不构成可外挂槽位），此时条只能落 inner；容器就位后 1 秒内必须
+  // 迁到 outer。旧实现落进 inner 后永不重判，会永久停在回退挂载（issue #16）。
   const coldPage = await browser.newPage({ viewport: { width: 1280, height: 738 } });
   try {
     const errs = [];
     coldPage.on('pageerror', (e) => errs.push(String(e)));
-    await coldPage.setContent(HOST_HTML(ASSETS, { historyHeight: 0 }));
+    await coldPage.setContent(HOST_HTML(ASSETS, { scrollOverflowY: 'hidden' }));
     await coldPage.waitForTimeout(1400);
-    const beforeGrow = await coldPage.evaluate(() => {
-      const sc = document.querySelector('.scroll');
+    const before = await coldPage.evaluate(() => {
       const bar = [...document.querySelectorAll('.zsb-bar')].pop();
       return {
-        scrollable: sc.scrollHeight > sc.clientHeight + 1,
         count: document.querySelectorAll('.zsb-bar').length,
         slot: bar ? bar.getAttribute('data-zsb-slot') : null,
         composer: Math.round(document.querySelector('.region').getBoundingClientRect().top),
       };
     });
-    await coldPage.evaluate(() => { document.querySelector('.history').style.height = '2400px'; });
+    const scrollTopBefore = await coldPage.evaluate(() => {
+      const sc = [...document.querySelectorAll('.scroll')].pop();
+      return { scrollTop: sc.scrollTop, barTopBefore: Math.round([...document.querySelectorAll('.zsb-bar')].pop().getBoundingClientRect().top) };
+    });
+    await coldPage.evaluate(() => { document.querySelector('.scroll').style.overflowY = 'auto'; });
     await coldPage.waitForTimeout(2200);
-    const afterGrow = await coldPage.evaluate(() => {
+    const settled = await coldPage.evaluate(() => Math.round(document.querySelector('.region').getBoundingClientRect().top));
+    await coldPage.waitForTimeout(1500);
+    const late = await coldPage.evaluate(() => Math.round(document.querySelector('.region').getBoundingClientRect().top));
+    const after = await coldPage.evaluate(() => {
       const bar = [...document.querySelectorAll('.zsb-bar')].pop();
       const b = bar.getBoundingClientRect();
       const region = document.querySelector('.region').getBoundingClientRect();
@@ -423,20 +435,53 @@ try {
         gapAbove: Math.round(b.top - region.bottom),
         gapBelowPane: Math.round(pane.bottom - b.bottom),
         composer: Math.round(region.top),
+        barTop: Math.round(b.top),
       };
     });
-    const coldCtx = JSON.stringify({ beforeGrow, afterGrow, errors: errs });
+    const coldCtx = JSON.stringify({ before, scrollTopBefore, after, settled, late, errors: errs });
     assert.deepEqual(errs, [], '冷启动迁移不得报错: ' + coldCtx);
-    assert.equal(beforeGrow.scrollable, false, '冷启动初始态必须不可滚: ' + coldCtx);
-    assert.equal(beforeGrow.slot, 'outer', '新判据在冷启动首轮就应挂 outer: ' + coldCtx);
-    assert.equal(afterGrow.count, 1, '迁移后仍应只有一条状态条: ' + coldCtx);
-    assert.equal(afterGrow.slot, 'outer', '内容到位后应保持 outer: ' + coldCtx);
-    assert.ok(Math.abs(afterGrow.gapBelowPane - afterGrow.gapAbove) <= 2,
-      '迁移后上下间距必须对称（上 ' + afterGrow.gapAbove + ' / 下 ' + afterGrow.gapBelowPane + '）: ' + coldCtx);
-    assert.ok(Math.abs(afterGrow.composer - beforeGrow.composer) <= 2,
-      '迁移不得让输入框漂移: ' + coldCtx);
+    assert.equal(before.count, 1, '初始化应只有一条状态条: ' + coldCtx);
+    assert.equal(before.slot, 'inner', '滚动容器未就位时应落 inner: ' + coldCtx);
+    assert.equal(after.count, 1, '迁移后仍应只有一条状态条: ' + coldCtx);
+    assert.equal(after.slot, 'outer', '滚动容器就位后应迁到 outer: ' + coldCtx);
+    assert.ok(Math.abs(after.gapBelowPane - after.gapAbove) <= 2,
+      '迁移后上下间距必须对称（上 ' + after.gapAbove + ' / 下 ' + after.gapBelowPane + '）: ' + coldCtx);
+    // 条离开 dock 后输入框会一次性下移条所占的高度，这是迁移的固有代价；要求的是
+    // 位移有界（不超过条高 + 间距）且此后不再变化，不是零位移。
+    assert.ok(Math.abs(after.composer - before.composer) <= 40,
+      '迁移造成的输入框位移必须有界: ' + coldCtx);
+    assert.equal(late, settled, '迁移收敛后输入框不得继续漂移: ' + coldCtx);
   } finally {
     await coldPage.close();
+  }
+
+  // L：防抖。dock 为 sticky 但 resolveSlot 因健全性检查（裁剪祖先是 overflow:hidden
+  // 的外壳、层级越界）给不出槽位时，对账必须保持 inner 不动，不能求出 want=outer 而
+  // 每秒卸载重建（那会关闭弹层、闪屏）。判据：8 秒内 bar 节点身份不变。
+  const debouncePage = await browser.newPage({ viewport: { width: 1280, height: 738 } });
+  try {
+    const errs = [];
+    debouncePage.on('pageerror', (e) => errs.push(String(e)));
+    await debouncePage.setContent(HOST_HTML(ASSETS, { dockOpaqueShell: true }));
+    await debouncePage.waitForTimeout(1200);
+    await debouncePage.evaluate(() => { window.__probeBar = [...document.querySelectorAll('.zsb-bar')].pop(); });
+    await debouncePage.waitForTimeout(8000);
+    const debounce = await debouncePage.evaluate(() => {
+      const bar = [...document.querySelectorAll('.zsb-bar')].pop();
+      return {
+        count: document.querySelectorAll('.zsb-bar').length,
+        sameNode: bar === window.__probeBar,
+        slot: bar ? bar.getAttribute('data-zsb-slot') : null,
+      };
+    });
+    const debounceCtx = JSON.stringify({ debounce, errors: errs });
+    assert.deepEqual(errs, [], '防抖场景不得报错: ' + debounceCtx);
+    assert.equal(debounce.count, 1, '防抖场景仍应只有一条状态条: ' + debounceCtx);
+    assert.equal(debounce.slot, 'inner', 'sticky 但不可外挂时应保持 inner: ' + debounceCtx);
+    assert.equal(debounce.sameNode, true,
+      'sticky 但不可外挂时不得每轮卸载重建（bar 节点身份必须不变）: ' + debounceCtx);
+  } finally {
+    await debouncePage.close();
   }
 
   // K：浮窗形态（侧栏完整视图）。dock 为 absolute，滚动容器照样可滚——正是旧判据会
