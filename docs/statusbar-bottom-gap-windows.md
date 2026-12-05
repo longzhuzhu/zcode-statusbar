@@ -87,14 +87,26 @@ inner 回退挂载后再也不会重新判定。回退路径只回收滚动容�
 `sticky bottom-0`，侧栏浮窗 `absolute inset-x-0 bottom-0`。
 
 - `dockPosition()`：`[data-v4-composer-dock]` 属性优先，缺属性时向上找第一个
-  `position: sticky` 祖先兜底；结果 `sticky` / `absolute` / `unknown`。
+  `sticky` 或 `absolute` 祖先兜底；结果 `sticky` / `absolute` / `unknown`。
+  兜底必须认 absolute：浮窗 dock 就是 absolute，只认 sticky 会让 sticky → absolute
+  切换卡在 outer。
 - `resolveSlot`：`sticky` 才返回槽位；删除可滚判据；保留 `overflow-y: auto|scroll`
   与 `pane.contains(host)` 健全性检查。
-- `attemptMount`：已挂载时每轮对账，形态与槽位不符则卸载重建（浮窗切换可能不换
-  anchor，必须双向对账）。
+- `attemptMount`：已挂载时每轮对账，但判据是「能不能真正产出槽位」：inner 时只有
+  resolveSlot 成功才升级 outer，outer 只在形态明确为 absolute 时降级，槽位换层跟着搬。
+  只看形态会在「sticky 但不可外挂」时每秒卸载重建，弹层被反复关闭。
+- `unknown` 时保持现状不迁移（不是「一律保持 inner」）。
 - 浮窗形态保持 inner：宿主用 dock 实测高度裁剪收起态，状态条撑高约 30px 是代价。
 - 回退路径算法不动：将来识别落空时 27px 会重现，改它之前必须先复现并排除偏差 25
   的振荡。
+
+### 已知限制
+
+浮窗形态下状态条撑高 dock 约 30px，宿主按 dock 实测高度裁剪收起态。若输入区接近
+视口高，条可能被推出浮窗可视区——夹具无法可靠复现（取决于宿主对浮窗 dock 的裁剪
+方式），须在真机上确认。真机验收第 4 条专门检查这一项。
+
+### 验收
 
 diag 新增 `dock` 字段（`sticky` / `absolute` / `unknown`），真机验收时与 `slot`、
 `gap` 一起读：`slot === "outer"`、`dock === "sticky"`、`gap` 两个数相等（±1）。

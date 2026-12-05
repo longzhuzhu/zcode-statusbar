@@ -17,7 +17,7 @@ import { CHROME } from './render-statusbar.mjs';
 //   C. 重复注入（内核热重载）后页面里仍只有一条状态条，且输入框位置不变
 //   D. 采样循环只有一套
 const HOST_HTML = (src, { historyHeight = 2400, dockPosition = 'sticky',
-  scrollOverflowY = 'auto', dockOpaqueShell = false } = {}) => `<!doctype html><html><head><meta charset="utf-8"><style>
+  scrollOverflowY = 'auto', dockOpaqueShell = false, dockAttr = false } = {}) => `<!doctype html><html><head><meta charset="utf-8"><style>
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; overflow: hidden; }
   body { font: 12px -apple-system, system-ui, sans-serif; }
@@ -60,7 +60,7 @@ const HOST_HTML = (src, { historyHeight = 2400, dockPosition = 'sticky',
           <div class="card"><span>7 个文件已更改 +347 -1</span><span>撤销</span></div>
         </div>
         ${dockOpaqueShell ? '<div class="dock-shell">' : ''}
-        <div class="dock"><div class="dock-content"><div class="anchor">
+        <div class="dock"${dockAttr ? ' data-v4-composer-dock="true"' : ''}><div class="dock-content"><div class="anchor">
           <div class="chip">处理中 5/6</div>
           <div class="transition"><div class="layer-slot">
             <div class="region chat-composer-region" data-testid="v4-composer">
@@ -484,13 +484,15 @@ try {
     await debouncePage.close();
   }
 
-  // K：浮窗形态（侧栏完整视图）。dock 为 absolute，滚动容器照样可滚——正是旧判据会
-  // 误挂 outer 的形态。新判据要求 sticky，识别到 absolute 后保持 inner，且不得迁移。
+  // K：浮窗形态（侧栏完整视图）。dock 为 absolute 且带宿主属性，滚动容器照样可滚——
+  // 正是旧判据会误挂 outer 的形态。新判据要求 sticky，识别到 absolute 后保持 inner。
+  // 带属性是为了覆盖「识别到浮窗后拒绝外挂」这条路径（无属性时靠 unknown 不动，
+  // 测到的是另一件事）。
   const floatingPage = await browser.newPage({ viewport: { width: 1280, height: 738 } });
   try {
     const errs = [];
     floatingPage.on('pageerror', (e) => errs.push(String(e)));
-    await floatingPage.setContent(HOST_HTML(ASSETS, { dockPosition: 'absolute' }));
+    await floatingPage.setContent(HOST_HTML(ASSETS, { dockPosition: 'absolute', dockAttr: true }));
     await floatingPage.waitForTimeout(1500);
     const at1 = await floatingPage.evaluate(() => {
       const bar = [...document.querySelectorAll('.zsb-bar')].pop();
@@ -517,7 +519,42 @@ try {
     await floatingPage.close();
   }
 
-  console.log('Passed composer-dock: 短会话、冷启动迁移与浮窗形态的槽位判定');
+  // M：normal → 浮窗的动态切换。anchor 不变，只有 dock 定位从 sticky 变 absolute。
+  // 属性缺失时也必须认出来并降级——兜底识别若只认 sticky，条会卡在 outer、被拖进
+  // 绝对定位盒里。这条覆盖「无属性 + sticky → absolute」这一最容易失守的路径。
+  const switchPage = await browser.newPage({ viewport: { width: 1280, height: 738 } });
+  try {
+    const errs = [];
+    switchPage.on('pageerror', (e) => errs.push(String(e)));
+    await switchPage.setContent(HOST_HTML(ASSETS, { dockPosition: 'sticky' }));
+    await switchPage.waitForTimeout(1500);
+    const normal = await switchPage.evaluate(() => {
+      const bar = [...document.querySelectorAll('.zsb-bar')].pop();
+      return { slot: bar ? bar.getAttribute('data-zsb-slot') : null };
+    });
+    await switchPage.evaluate(() => { document.querySelector('.dock').style.position = 'absolute'; });
+    await switchPage.waitForTimeout(2500);
+    const floating = await switchPage.evaluate(() => {
+      const bar = [...document.querySelectorAll('.zsb-bar')].pop();
+      return { count: document.querySelectorAll('.zsb-bar').length, slot: bar ? bar.getAttribute('data-zsb-slot') : null };
+    });
+    await switchPage.evaluate(() => { document.querySelector('.dock').style.position = 'sticky'; });
+    await switchPage.waitForTimeout(2500);
+    const back = await switchPage.evaluate(() => {
+      const bar = [...document.querySelectorAll('.zsb-bar')].pop();
+      return { count: document.querySelectorAll('.zsb-bar').length, slot: bar ? bar.getAttribute('data-zsb-slot') : null };
+    });
+    const switchCtx = JSON.stringify({ normal, floating, back, errors: errs });
+    assert.deepEqual(errs, [], '形态切换不得报错: ' + switchCtx);
+    assert.equal(normal.slot, 'outer', '普通形态应挂 outer: ' + switchCtx);
+    assert.equal(floating.slot, 'inner', '切到浮窗后应降级 inner（属性缺失也要认 absolute）: ' + switchCtx);
+    assert.equal(back.slot, 'outer', '切回普通形态应升回 outer: ' + switchCtx);
+    assert.equal(back.count, 1, '来回切换后不得叠条: ' + switchCtx);
+  } finally {
+    await switchPage.close();
+  }
+
+  console.log('Passed composer-dock: 短会话、冷启动迁移、浮窗与形态切换的槽位判定');
   await page.close();
 } finally {
   await browser.close();

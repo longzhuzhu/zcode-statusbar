@@ -1365,8 +1365,9 @@
   // sticky bottom-0 与 absolute inset-x-0 bottom-0），滚动容器在浮窗下同样可滚——
   // 所以「能不能滚」不能作为外挂判据（见 ADR 0002）。
   //
-  // 识别顺序：属性优先（宿主自己声明结构位置），sticky 祖先兜底（3.19.1 是否保留
-  // data-v4-composer-dock 无法离线证实）。只读。
+  // 识别顺序：属性优先（宿主自己声明结构位置），无属性时从锚点向上找第一个
+  // sticky 或 absolute 祖先（3.19.1 是否保留 data-v4-composer-dock 无法离线证实）。
+  // 只读。
   function dockPosition(anchor, pane) {
     if (!anchor || !pane || typeof W.getComputedStyle !== 'function') return 'unknown';
     if (!pane.contains(anchor)) return 'unknown';
@@ -1379,10 +1380,13 @@
         if (pos === 'sticky' || pos === 'absolute') return pos;
         return 'unknown';
       }
-      // 属性缺失：向上找第一个 sticky 祖先。只认 sticky 不认 absolute——
-      // 任意绝对定位祖先都不是 dock 的证据（弹层、浮标都可能 absolute）。
+      // 属性缺失：最近的 sticky / absolute 祖先。absolute 必须认——浮窗形态的 dock
+      // 就是 absolute，不认它的话 sticky → absolute 切换会卡在 outer（条被拖进
+      // 绝对定位盒里，浮窗布局顶坏）。宿主里 absolute 若来自弹层/浮标而非 dock，
+      // resolveSlot 的滚动容器与层级检查会拦住它，不会因此误挂。
       for (var n = anchor.parentElement; n && n !== pane; n = n.parentElement) {
-        if (W.getComputedStyle(n).position === 'sticky') return 'sticky';
+        var style = W.getComputedStyle(n);
+        if (style.position === 'sticky' || style.position === 'absolute') return style.position;
       }
       return 'unknown';
     } catch (e) {

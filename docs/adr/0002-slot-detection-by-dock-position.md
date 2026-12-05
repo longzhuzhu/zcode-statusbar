@@ -18,10 +18,16 @@ accepted
 
 - `position: sticky` → 可外挂，条落在滚动容器之父节点（outer）。
 - `position: absolute`（侧栏浮窗形态）→ 保持 inner。
-- 识别不到 → 保持 inner，每轮轮询重试。
+- 识别不到（unknown）→ 保持现状，每轮轮询重试，不迁移。
 
-识别顺序：`[data-v4-composer-dock]` 属性优先，缺属性时向上找第一个 `sticky` 祖先兜底。
-已挂载状态每轮对账，形态与槽位不符时卸载重建。
+识别顺序：`[data-v4-composer-dock]` 属性优先；缺属性时向上找第一个 `sticky` 或
+`absolute` 祖先兜底。absolute 必须认——浮窗形态的 dock 就是 absolute，不认它的话
+sticky → absolute 切换会卡在 outer。
+
+已挂载状态每轮对账，但判据是「实际能不能产出槽位」而不是「形态是什么」：inner 时
+只有 `resolveSlot` 真能给出槽位才升级，outer 只在形态明确为 absolute 时降级，
+槽位换层跟着搬。否则「sticky 但不可外挂」（缺滚动容器、被 overflow:hidden 外壳
+包住）会算出 want=outer、have=inner，每个轮询周期卸载重建一次。
 
 ## 被否方案
 
