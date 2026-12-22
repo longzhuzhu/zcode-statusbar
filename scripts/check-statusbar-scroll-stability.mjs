@@ -8,10 +8,10 @@ import { CHROME } from './render-statusbar.mjs';
 // 钳制与宿主滞后重测量反馈进实测 inset，两态 guard 互斥、渲染节奏驱动 ~5Hz 交替
 // （真机采样见 docs/scroll-bottom-oscillation.md）。
 //
-// 现状：状态条已移出滚动容器（见 check-statusbar-composer-dock.mjs），补偿逻辑整体删除，
-// margin 由宿主 timeline 的 padding-bottom 一次性算出，不参与任何反馈环。因此本回归的
-// 不变量变成两条，比原「两起点收敛」更强也更好测：
-//   1. margin 在整个采样期恒定（只允许至多一次初值写入）
+// 现状：状态条已移出滚动容器（见 check-statusbar-composer-dock.mjs），上下间距由
+// 基准态实测收敛：每轮先回到同一基准几何再绝对算出目标 margin，不拿上一轮补偿当
+// 输入，反馈环从结构上不可能。因此本回归的不变量是两条：
+//   1. margin 值在整个采样期恒定（收敛结果不随滚动/渲染交替）
 //   2. 状态条位置在滚动全程不随渲染帧变化
 const HOST_HTML = (SRC) => `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <style>
@@ -108,7 +108,7 @@ try {
     assert.ok(p.flips <= 1, 'margin 不得持续交替（滚动 ' + p.scrollFrac + '）: ' + ctx);
     assert.equal(p.tops.length, 1, '状态条位置不得随渲染帧变化（滚动 ' + p.scrollFrac + '）: ' + ctx);
   }
-  // 全程只应有一个 margin 值：它由宿主 padding 一次性算出，不随滚动或渲染改变
+  // 全程只应有一个 margin 值：基准态收敛每轮算出同一目标，不随滚动或渲染改变
   const allMargins = new Set(phases.flatMap((p) => p.margins));
   assert.equal(allMargins.size, 1, 'margin 在滚动全程恒定: ' + ctx);
 

@@ -40,6 +40,8 @@ sticky → absolute 切换会卡在 outer。
 - 回退路径（`dockBottomMargin` / `balanceDockGap`）的算法保持不变，它只回收裁剪容器
   以内的留白。将来宿主再次改变结构、识别落到 unknown 时，27px 会重新出现。届时若要改
   回退路径，必须先在真机上复现并排除偏差 25 的振荡（见 docs/scroll-bottom-oscillation.md）。
+  0.2.6 只放宽识别（属性 static 外壳继续找祖先、滚动容器跳过 overflow:hidden 壳），
+  不动回退算法；diag 的 `gap` 在 inner 时也报实测值，识别落空时能直接读到死区大小。
 - 浮窗形态下状态条撑高 dock 约 30px（宿主据此裁剪收起态），这是为「浮窗里也有状态条」
   付出的代价。
 - 迁移走卸载重建，会关闭当时打开的弹层；迁移只发生在启动后一轮轮询内或用户切换浮窗时。
