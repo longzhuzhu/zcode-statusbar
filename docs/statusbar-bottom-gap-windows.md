@@ -111,3 +111,50 @@ inner 回退挂载后再也不会重新判定。回退路径只回收滚动容�
 diag 新增 `dock` 字段（`sticky` / `absolute` / `unknown`），真机验收时与 `slot`、
 `gap` 一起读：`slot === "outer"`、`dock === "sticky"`、`gap` 两个数相等（±1）。
 短会话（消息不满一屏）应给出同样结论；切到浮窗形态后 `slot === "inner"` 且条不消失。
+
+## 0.2.6 修复（上下间距双向收敛 + 槽位识别放宽）
+
+0.2.5 之后 Windows 上仍有「状态条跟输入框之间高度偏大」的报告。复查发现间距
+控制是单向、一次性的，三条路径都能让高度偏大且不会自愈：
+
+1. **上方开环**：只有下方间距实测收敛，上方靠 `margin-top:8px` 写死。dock /
+   dock-content / scroll 任一层带 `padding-bottom`、或 region 带
+   `margin-bottom`，那段留白整段叠在条上方。夹具实测 dock-content pb-4 即
+   上 24 / 下 8，diag 的 `gap.above` 报得出 24，却没有任何代码修正它。
+2. **下方一次性**：底部 margin 只在挂载与祖先 ResizeObserver 触发时算。
+   迟到布局（dock padding 后出现、字体/滚动条就位）改了留白而祖先尺寸不变时，
+   旧 margin 一直留着；`render()` 对 outer 直接跳过间距处理。
+3. **槽位判不出**：`[data-v4-composer-dock]` 属性层是 static 外壳时
+   `dockPosition` 直接返回 unknown（不继续找内层 sticky）；dock 内有
+   `overflow:hidden` 壳时 `resolveSlot` 先命中壳、因它不是滚动容器而拒绝。
+   两种形态条都永久停在 inner，滚动容器外的留白整段留在条下方，且 diag 的
+   `gap` 在 inner 时恒为 null，报告里分不清是哪一层没认出来。
+
+另外条高只给了 `min-height:22px`，宿主全局 `button{min-height:36px}` 类重置
+会把 pill 与条一起撑到 36px。
+
+修复：
+
+- 上下间距双向实测收敛（`applySlotMargin`）：基准态
+  （margin-top=8、margin-bottom=0）下量自然间距，margin-top 吸收输入框一侧
+  留白、margin-bottom 吸收面板一侧留白，两者恒为 8px。上方基准是输入框
+  padding-box 底，region 自身的 padding 不算进间距。基准态绝对算出目标、
+  不拿上一轮补偿当输入，沿用偏差 25 的防振荡结论；输入框未贴滚动容器底
+  （dockInset 超出 -8..64）时不补偿上方；补偿量夹取防结构误判。
+- 每轮渲染只读实测（`convergeSlotMargin`），偏离 >1px 才回基准态重算：
+  迟到布局在一轮内自愈，稳态不写样式、不强制重排、不重建节点。
+- 槽位识别放宽：属性层 static/relative 时继续向上找 sticky/absolute 祖先
+  （fixed 按 absolute 处理）；滚动容器按 `overflow-y:auto|scroll` 直接找，
+  跳过中间的 overflow:hidden 壳。回退路径算法不变（ADR 0002 的约束）。
+- 条与 pill 高度写死 22px（`height` + `min-height:0` + border-box），
+  不随宿主 button 重置漂移。
+- diag 的 `gap` 在 inner 时也报实测值，`bar` 增加 `height` / `marginTop`。
+
+验证：`test:composer-dock` 新增用例 N–R（上方留白叠加、scroll pb、迟到布局、
+dock 内 hidden 壳、属性 static 外壳、button min-height），全部收敛到
+上 8 / 下 8、条高 22；layout 78、interaction、scroll-stability、inject-chain、
+node 142 全绿。
+
+真机验收：diag 里 `version` 应为 0.2.6（不是则更新没落到运行目录，先查
+同步的 preserved 跳过），`slot:"outer"`、`dock:"sticky"`、`gap` 两数相等
+（±1）、`bar.height` 为 22（zoom 时为 22×缩放比）。

@@ -25,3 +25,9 @@ _Avoid_: 浮动 dock、floating dock（指输入区时）
 **死区（dead zone）**:
 状态条与可视底边之间、任何滚动都无法填入的空白。
 _Avoid_: 留白偏高、离底边偏高（那是症状，不是概念）
+
+**间距收敛（gap convergence）**:
+状态条上下间距恒为 8px 的控制方式：基准态实测自然间距后由 margin-top /
+margin-bottom 分别吸收宿主留白，每轮渲染偏离才重算。不假设宿主任何一层的
+padding 为常量。
+_Avoid_: 间距补偿（只指下方负 margin 时不精确）

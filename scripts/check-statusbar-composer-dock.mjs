@@ -17,7 +17,8 @@ import { CHROME } from './render-statusbar.mjs';
 //   C. 重复注入（内核热重载）后页面里仍只有一条状态条，且输入框位置不变
 //   D. 采样循环只有一套
 const HOST_HTML = (src, { historyHeight = 2400, dockPosition = 'sticky',
-  scrollOverflowY = 'auto', dockOpaqueShell = false, dockAttr = false } = {}) => `<!doctype html><html><head><meta charset="utf-8"><style>
+  scrollOverflowY = 'auto', dockOpaqueShell = false, dockAttr = false,
+  extraCss = '', dockInnerShell = false, attrWrapContents = false } = {}) => `<!doctype html><html><head><meta charset="utf-8"><style>
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; overflow: hidden; }
   body { font: 12px -apple-system, system-ui, sans-serif; }
@@ -34,10 +35,11 @@ const HOST_HTML = (src, { historyHeight = 2400, dockPosition = 'sticky',
   .card { display: flex; height: 40px; flex: none; align-items: center; justify-content: space-between;
     margin: 0 8px 8px; padding: 0 12px; border: 1px solid #e5e7eb; border-radius: 12px; background: #fff; }
   .dock { pointer-events: none; position: ${dockPosition}; bottom: 0; z-index: 20; display: flex; width: 100%; justify-content: center; }
-  /* 宿主常见的圆角裁剪壳：overflow:hidden 但不是滚动容器，dock 仍为 sticky。
-     resolveSlot 的健全性检查会拒绝它，而 dockPosition 仍然报 sticky——两者不一致
-     正是「每秒卸载重建」的触发条件。 */
+  /* 圆角裁剪壳：overflow:hidden 但不是滚动容器。包在 dock 外时它同时切断 sticky
+     的约束盒（用例 L 的不可外挂形态）；包在 dock 内、dock-content 外时 sticky 不受
+     影响，槽位判定应跳过它找到真正的滚动容器（用例 P）。 */
   .dock-shell { overflow: hidden; border-radius: 12px; }
+  .dock-inner-shell { overflow: hidden; border-radius: 12px; width: 100%; }
   /* 宿主的宽度基准：dock-content 带 max-w-6xl（72rem=1152px）居中。少了这条，条按
      窗格全宽居中而输入框按内容列居中，左右间隙会差出几百像素（真机实测 220px）。 */
   .dock-content { pointer-events: auto; position: relative; z-index: 10; width: 100%; flex-shrink: 0;
@@ -50,6 +52,7 @@ const HOST_HTML = (src, { historyHeight = 2400, dockPosition = 'sticky',
   .surface { position: relative; width: 100%; border: 1px solid rgba(0,0,0,.14); border-radius: 16px; padding: 12px; height: 150px; background: #fff; }
   .hidden-usage { display: none; }
   .zsb-est, .zsb-pulse { animation: none !important; opacity: 1 !important; }
+  ${extraCss}
 </style></head><body>
 <div class="shell"><div class="pane" data-session-id="sess_demo">
   <div class="timeline">
@@ -60,7 +63,8 @@ const HOST_HTML = (src, { historyHeight = 2400, dockPosition = 'sticky',
           <div class="card"><span>7 个文件已更改 +347 -1</span><span>撤销</span></div>
         </div>
         ${dockOpaqueShell ? '<div class="dock-shell">' : ''}
-        <div class="dock"${dockAttr ? ' data-v4-composer-dock="true"' : ''}><div class="dock-content"><div class="anchor">
+        ${attrWrapContents ? '<div data-v4-composer-dock="true" style="display:contents">' : ''}
+        <div class="dock"${dockAttr ? ' data-v4-composer-dock="true"' : ''}>${dockInnerShell ? '<div class="dock-inner-shell">' : ''}<div class="dock-content"><div class="anchor">
           <div class="chip">处理中 5/6</div>
           <div class="transition"><div class="layer-slot">
             <div class="region chat-composer-region" data-testid="v4-composer">
@@ -68,7 +72,8 @@ const HOST_HTML = (src, { historyHeight = 2400, dockPosition = 'sticky',
               <div class="chat-composer-input-surface surface">输入消息…</div>
             </div>
           </div></div>
-        </div></div></div>
+        </div></div>${dockInnerShell ? '</div>' : ''}</div>
+        ${attrWrapContents ? '</div>' : ''}
         ${dockOpaqueShell ? '</div>' : ''}
       </div>
     </div>
@@ -455,14 +460,14 @@ try {
     await coldPage.close();
   }
 
-  // L：防抖。dock 为 sticky 但 resolveSlot 因健全性检查（裁剪祖先是 overflow:hidden
-  // 的外壳、层级越界）给不出槽位时，对账必须保持 inner 不动，不能求出 want=outer 而
-  // 每秒卸载重建（那会关闭弹层、闪屏）。判据：8 秒内 bar 节点身份不变。
+  // L：防抖。dock 为 sticky 但 resolveSlot 给不出槽位（没有 overflow-y:auto|scroll
+  // 的滚动祖先）时，对账必须保持 inner 不动，不能求出 want=outer 而每秒卸载重建
+  // （那会关闭弹层、闪屏）。判据：8 秒内 bar 节点身份不变。
   const debouncePage = await browser.newPage({ viewport: { width: 1280, height: 738 } });
   try {
     const errs = [];
     debouncePage.on('pageerror', (e) => errs.push(String(e)));
-    await debouncePage.setContent(HOST_HTML(ASSETS, { dockOpaqueShell: true }));
+    await debouncePage.setContent(HOST_HTML(ASSETS, { dockOpaqueShell: true, scrollOverflowY: 'hidden' }));
     await debouncePage.waitForTimeout(1200);
     await debouncePage.evaluate(() => { window.__probeBar = [...document.querySelectorAll('.zsb-bar')].pop(); });
     await debouncePage.waitForTimeout(8000);
@@ -553,6 +558,91 @@ try {
   } finally {
     await switchPage.close();
   }
+
+  // N–R：上下间距双向收敛与槽位识别放宽（Windows 高度偏大的三条路径）。
+  // 此前只有下方收敛：dock 一带 padding-bottom，上方间距就整段叠上去（上 24 / 下 8）；
+  // 属性层是 static 外壳、或 dock 内有 overflow:hidden 壳时槽位判不出，条停在 inner。
+  const measureGaps = (page) => page.evaluate(() => {
+    const sc = document.querySelector('.scroll');
+    sc.scrollTop = sc.scrollHeight;
+    const bar = [...document.querySelectorAll('.zsb-bar')].pop();
+    const b = bar.getBoundingClientRect();
+    const surface = document.querySelector('.surface').getBoundingClientRect();
+    const pane = document.querySelector('[data-session-id]').getBoundingClientRect();
+    return {
+      count: document.querySelectorAll('.zsb-bar').length,
+      slot: bar.getAttribute('data-zsb-slot'),
+      gapAbove: Math.round(b.top - surface.bottom),
+      gapBelowPane: Math.round(pane.bottom - b.bottom),
+      barH: Math.round(b.height),
+      marginTop: bar.style.marginTop || null,
+      diagGap: window.__ZCODE_STATUSBAR_DIAG ? window.__ZCODE_STATUSBAR_DIAG.gap : null,
+    };
+  });
+  const GAP_CASES = [
+    // N：dock-content / region 的底部留白叠在条上方，必须被 margin-top 吸收。
+    // region 带 padding-bottom 时视觉基准是输入面下沿，不是 region 边框盒下沿。
+    { label: 'N dock-content pb16 + region mb8 + region pb12',
+      opts: { extraCss: '.dock-content{padding-bottom:16px} .region{margin-bottom:8px;padding-bottom:12px}' } },
+    { label: 'N2 scroll pb16', opts: { extraCss: '.scroll{padding-bottom:16px}' } },
+    // P：dock 内 overflow:hidden 壳不是滚动容器，槽位判定应跳过它。
+    { label: 'P dock 内 hidden 壳', opts: { dockInnerShell: true } },
+    // Q：属性层是 static 外壳（display:contents）、sticky 在内层，不得判 unknown。
+    { label: 'Q 属性外壳 static', opts: { attrWrapContents: true } },
+    // R：宿主全局 button min-height 不得把条撑高（Windows 侧重置形态）。
+    { label: 'R host button min-height36', opts: { extraCss: 'button{min-height:36px}' } },
+  ];
+  for (const c of GAP_CASES) {
+    const p = await browser.newPage({ viewport: { width: 1280, height: 738 } });
+    try {
+      const errs = [];
+      p.on('pageerror', (e) => errs.push(String(e)));
+      await p.setContent(HOST_HTML(ASSETS, c.opts));
+      await p.waitForTimeout(1600);
+      const row = await measureGaps(p);
+      const ctx = JSON.stringify({ row, errors: errs });
+      assert.deepEqual(errs, [], c.label + ' 不得报错: ' + ctx);
+      assert.equal(row.count, 1, c.label + ' 应只有一条状态条: ' + ctx);
+      assert.equal(row.slot, 'outer', c.label + ' 应挂 outer: ' + ctx);
+      assert.ok(Math.abs(row.gapAbove - 8) <= 1,
+        c.label + ' 上方间距必须收敛到 8（实测 ' + row.gapAbove + '）: ' + ctx);
+      assert.ok(Math.abs(row.gapBelowPane - 8) <= 1,
+        c.label + ' 下方间距必须收敛到 8（实测 ' + row.gapBelowPane + '）: ' + ctx);
+      assert.equal(row.barH, 22, c.label + ' 条高必须恒为 22: ' + ctx);
+    } finally {
+      await p.close();
+    }
+  }
+
+  // O：迟到布局。挂载后宿主才给 dock-content 加 padding-bottom（祖先尺寸不变，
+  // ResizeObserver 不触发），下一轮渲染必须把上方间距收敛回来，且不重建 bar 节点。
+  const latePage = await browser.newPage({ viewport: { width: 1280, height: 738 } });
+  try {
+    const errs = [];
+    latePage.on('pageerror', (e) => errs.push(String(e)));
+    await latePage.setContent(HOST_HTML(ASSETS));
+    await latePage.waitForTimeout(1600);
+    const before = await measureGaps(latePage);
+    await latePage.evaluate(() => {
+      window.__probeBar = [...document.querySelectorAll('.zsb-bar')].pop();
+      document.querySelector('.dock-content').style.paddingBottom = '16px';
+    });
+    await latePage.waitForTimeout(2600);
+    const after = await measureGaps(latePage);
+    const sameNode = await latePage.evaluate(() =>
+      [...document.querySelectorAll('.zsb-bar')].pop() === window.__probeBar);
+    const lateCtx = JSON.stringify({ before, after, sameNode, errors: errs });
+    assert.deepEqual(errs, [], '迟到布局不得报错: ' + lateCtx);
+    assert.equal(after.slot, 'outer', '迟到布局后仍应 outer: ' + lateCtx);
+    assert.ok(Math.abs(after.gapAbove - 8) <= 1,
+      '迟到 padding 后上方间距必须收敛回 8（实测 ' + after.gapAbove + '）: ' + lateCtx);
+    assert.ok(Math.abs(after.gapBelowPane - 8) <= 1,
+      '迟到 padding 后下方间距必须保持 8（实测 ' + after.gapBelowPane + '）: ' + lateCtx);
+    assert.equal(sameNode, true, '收敛不得重建 bar 节点: ' + lateCtx);
+  } finally {
+    await latePage.close();
+  }
+  console.log('Passed composer-dock: 上下间距双向收敛、迟到布局与槽位识别放宽');
 
   console.log('Passed composer-dock: 短会话、冷启动迁移、浮窗与形态切换的槽位判定');
   await page.close();
